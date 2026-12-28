@@ -33,3 +33,7 @@ Single-page app using `genlayer-js` that genuinely calls the contract: deploy a 
 - The designated source must be a public URL readable as text.
 - The LLM sees the first 7,000 characters of the source (4,000 for counter-evidence).
 - One dispute per market by design, to bound adjudication cost.
+- Leader results are shape-validated by validators (exactly
+  outcome/confidence/key_fact/reasoning, correctly typed); extra or missing
+  fields are rejected, and only those validated fields are copied into the
+  stored record, so a leader cannot overwrite the market's audit trail.

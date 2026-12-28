@@ -47,6 +47,37 @@ class PredictionMarketResolver(gl.Contract):
         if len(url) > 500:
             raise gl.vm.UserError("url too long (max 500 chars)")
 
+    @staticmethod
+    def _validated_outcome(leader) -> dict:
+        """Return the leader result only if it has exactly the expected shape.
+
+        Extra, missing, or wrong-typed fields are rejected so a leader result
+        cannot smuggle audit-trail fields (id, question, source_url, status,
+        ...) past the validators and into the stored market record.
+        """
+        if not isinstance(leader, dict):
+            return None
+        if set(leader.keys()) != {"outcome", "confidence", "key_fact", "reasoning"}:
+            return None
+        if leader["outcome"] not in ("yes", "no", "unresolved"):
+            return None
+        confidence = leader["confidence"]
+        if isinstance(confidence, bool) or not isinstance(confidence, int):
+            return None
+        if confidence < 0 or confidence > 100:
+            return None
+        if not isinstance(leader["key_fact"], str) or len(leader["key_fact"]) > 1000:
+            return None
+        if not isinstance(leader["reasoning"], str) or len(leader["reasoning"]) > 1000:
+            return None
+        # Rebuild locally from the validated fields only.
+        return {
+            "outcome": leader["outcome"],
+            "confidence": confidence,
+            "key_fact": leader["key_fact"],
+            "reasoning": leader["reasoning"],
+        }
+
     def _adjudicate(self, question: str, criteria: str, source_url: str, counter_url: str) -> dict:
         def leader_fn():
             page = gl.nondet.web.render(source_url, mode="text")[:7000]
@@ -86,15 +117,22 @@ guessing. Respond with ONLY a JSON object, no markdown:
             if not isinstance(leader_result, gl.vm.Return):
                 return False
             try:
-                leader = json.loads(leader_result.calldata)
+                leader = self._validated_outcome(json.loads(leader_result.calldata))
             except Exception:
+                return False
+            if leader is None:
                 return False
             mine = json.loads(leader_fn())
             if mine["outcome"] != leader["outcome"]:
                 return False
-            return abs(mine["confidence"] - int(leader["confidence"])) <= 30
+            return abs(mine["confidence"] - leader["confidence"]) <= 30
 
-        return json.loads(gl.vm.run_nondet_unsafe(leader_fn, validator_fn))
+        agreed = self._validated_outcome(
+            json.loads(gl.vm.run_nondet_unsafe(leader_fn, validator_fn))
+        )
+        if agreed is None:
+            raise gl.vm.UserError("leader result failed shape validation")
+        return agreed
 
     @gl.public.write
     def create_market(self, question: str, criteria: str, source_url: str) -> str:
@@ -127,7 +165,13 @@ guessing. Respond with ONLY a JSON object, no markdown:
         if record["status"] not in ("open", "disputed"):
             raise gl.vm.UserError("market already resolved; dispute first if eligible")
         outcome = self._adjudicate(record["question"], record["criteria"], record["source_url"], record["counter_url"])
-        record.update(outcome)
+        # Copy only the adjudicated fields; audit fields (id, question,
+        # criteria, source_url, counter_url, disputes_used) always come
+        # from the stored record, never from the leader result.
+        record["outcome"] = outcome["outcome"]
+        record["confidence"] = outcome["confidence"]
+        record["key_fact"] = outcome["key_fact"]
+        record["reasoning"] = outcome["reasoning"]
         record["status"] = "final" if record["disputes_used"] > 0 else "resolved"
         record["resolutions"] = int(record["resolutions"]) + 1
         self._save(market_id, record)
